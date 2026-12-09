@@ -191,16 +191,16 @@ function World({ terrain, layer, paths, rovers, radius, view, onPoint }: ScenePr
   }
 
   return <>
-    <color attach="background" args={['#eff4f9']}/>
+    <color attach="background" args={['#f0f2e9']}/>
     <ambientLight intensity={1.65}/>
     <directionalLight position={[-12, 21, 11]} intensity={2.1} color="#ffffff"/>
     <Camera surface={surface} top={view === 'top'}/>
     <mesh position-y={surface.low - 0.56}>
       <boxGeometry args={[surface.width + 0.14, 0.95, surface.depth + 0.14]}/>
-      <meshStandardMaterial color="#b8c9d8" roughness={1}/>
+      <meshStandardMaterial color="#bac5b2" roughness={1}/>
     </mesh>
     <mesh geometry={mesh} onClick={choose}><meshStandardMaterial vertexColors roughness={0.93}/></mesh>
-    <gridHelper args={[Math.max(surface.width, surface.depth) * 1.65, 20, '#becde0', '#dce5f0']} position-y={surface.low - 1.1}/>
+    <gridHelper args={[Math.max(surface.width, surface.depth) * 1.65, 20, '#bbc7b4', '#dce3d5']} position-y={surface.low - 1.1}/>
     <Route points={paths.sem} color={DEFENSE_COLORS.sem} surface={surface}/>
     <Route points={paths.rp} color={DEFENSE_COLORS.rp} surface={surface}/>
     <Endpoint point={terrain.start} color="#234fd2" surface={surface}/>

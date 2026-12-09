@@ -233,7 +233,7 @@ function Workbench({ data, live, ready, busy, setBusy }: {
       <section className="panel map-panel" aria-label="Bản đồ tương tác">
         <div className="map-toolbar">
           <div className="segments" aria-label="Góc nhìn">
-            {([['three', '3D'], ['top', 'Từ trên'], ['flat', '2D']] as const).map(([id, label]) =>
+            {([['three', 'Góc nghiêng'], ['top', 'Từ trên'], ['flat', '2D']] as const).map(([id, label]) =>
               <button key={id} aria-pressed={view === id} onClick={() => setView(id)}>{label}</button>)}
           </div>
           <div className="segments" aria-label="Lớp bản đồ">
