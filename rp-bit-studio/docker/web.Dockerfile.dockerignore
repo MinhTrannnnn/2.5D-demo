@@ -1,0 +1,10 @@
+**
+!rp-bit-studio/app/**
+!rp-bit-studio/components/**
+!rp-bit-studio/package.json
+!rp-bit-studio/package-lock.json
+!rp-bit-studio/tsconfig.json
+!rp-bit-studio/next.config.ts
+!rp-bit-lab/src/model.ts
+!rp-bit-lab/src/terrain.ts
+!rp-bit-lab/src/rover.ts

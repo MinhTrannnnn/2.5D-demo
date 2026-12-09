@@ -1,0 +1,22 @@
+name: rpbit-studio
+services:
+  api:
+    build:
+      context: ..
+      dockerfile: rp-bit-studio/docker/api.Dockerfile
+    volumes:
+      - ./data:/app/data:ro
+    healthcheck:
+      test: ["CMD", "/opt/env/bin/python", "-c", "import json,urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8790/api/health', timeout=2))['ready']"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+  web:
+    build:
+      context: ..
+      dockerfile: rp-bit-studio/docker/web.Dockerfile
+    ports:
+      - "127.0.0.1:${STUDIO_PORT:-3100}:3000"
+    depends_on:
+      api:
+        condition: service_healthy

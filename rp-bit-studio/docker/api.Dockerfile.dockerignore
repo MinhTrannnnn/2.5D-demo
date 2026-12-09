@@ -1,0 +1,12 @@
+**
+!rp-bit-studio/api/**
+!rp-bit-studio/docker/CMakeLists.txt
+!benchmark_25d_design/cpp/geometry.hpp
+!benchmark_25d_design/repo_pair_v8/planner_worker.cpp
+!benchmark_25d_design/repo_pair_v8/__init__.py
+!benchmark_25d_design/repo_pair_v8/common_oracle.py
+!benchmark_25d_design/repo_pair_v8/reference/include/**
+!benchmark_25d_design/repo_pair_v8/reference/src/**
+!benchmark_25d_design/repo_pair_v8/reference/tools/native_paper_v3_sem_evaluator.py
+!benchmark_25d_design/bench25d/**
+**/__pycache__/
