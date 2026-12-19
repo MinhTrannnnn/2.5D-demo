@@ -4,6 +4,7 @@
 #include "terrain25d/RpBit.hpp"
 #include "terrain25d/RpBitA5.hpp"
 #include "terrain25d/SemRrtStar.hpp"
+#include "terrain25d/PutnStatic.hpp"
 #include <boost/json/src.hpp>
 #include <ompl/base/ScopedState.h>
 #include <ompl/base/objectives/PathLengthOptimizationObjective.h>
@@ -17,6 +18,22 @@ using Clock=std::chrono::steady_clock;
 static double elapsed(Clock::time_point p){return std::chrono::duration<double>(Clock::now()-p).count();}
 static std::string str(const j::value &v){return std::string(v.as_string());}
 static t::Point pt(const j::value &v){auto a=v.as_array();return {j::value_to<double>(a[0]),j::value_to<double>(a[1])};}
+static std::vector<t::Point3> loadCloud(const std::string &path) {
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    const auto bytes = input.tellg();
+    constexpr std::streamsize pointSize = 3 * sizeof(double);
+    if (bytes <= 0 || bytes % pointSize != 0)
+        throw std::runtime_error("invalid PUTN observation cloud size");
+    input.seekg(0);
+    std::vector<t::Point3> points;
+    points.reserve(bytes / pointSize);
+    double xyz[3];
+    while (input.read(reinterpret_cast<char *>(xyz), pointSize))
+        points.push_back({xyz[0], xyz[1], xyz[2]});
+    if (points.size() != static_cast<std::size_t>(bytes / pointSize))
+        throw std::runtime_error("could not read the PUTN observation cloud");
+    return points;
+}
 int main(int argc,char **argv){
  try{
   if(argc!=3)throw std::runtime_error("usage: planner_worker prepared-request.json raw-result.json");
@@ -99,6 +116,19 @@ int main(int argc,char **argv){
    diagnostics["termination"]=cv.converged?"CONVERGED_NO_IMPROVEMENT":
       result==t::SemStatus::InvalidHardEndpoints||result==t::SemStatus::InvalidNativeEndpoints?"INVALID_QUERY":"TIME_BUDGET";
    if(result==t::SemStatus::InvalidHardEndpoints||result==t::SemStatus::InvalidNativeEndpoints)status="NATIVE_MODEL_REJECTED";
+  }else if(method=="putn_pf_rrtstar"){
+   // The paper-first port keeps its native objective and uses the dataset slope cap in tau.
+   t::PutnStatic planner(map,loadCloud(str(req.at("cloud_path"))),true,geometry.cap);
+   planner.setConvergenceStop(.001,4000);
+   cpp_preprocessing=elapsed(began);phase("SEARCH");began=Clock::now();
+   const auto outcome=planner.solve(start,goal,seed,budget,true,0,[&](const t::PutnSnapshot &candidate){
+    publish(candidate.elapsed_seconds,candidate.path,candidate.planner_objective);
+   });
+   diagnostics["iterations"]=planner.stats().iterations;
+   diagnostics["tau_slope_cap_deg"]=geometry.cap;
+   diagnostics["termination"]=outcome==-2?"INVALID_QUERY":
+      planner.convergence().converged?"CONVERGED_NO_IMPROVEMENT":"TIME_BUDGET";
+   if(outcome==-2)status="NATIVE_MODEL_REJECTED";
   }else throw std::runtime_error("unknown method");
   double wall=elapsed(began);
   if(!snapshots.empty())status="SUCCESS";

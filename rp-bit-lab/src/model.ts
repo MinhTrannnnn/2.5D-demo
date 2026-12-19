@@ -13,13 +13,14 @@ export type Overlay = {
 export type Terrain = {
   cellSize: number;
   elevation: Surface;
+  surfaceElevation?: Surface;
   blocked: Mask;
   start: Point;
   goal: Point;
   overlay?: Overlay | null;
 };
 export type GridMap = Terrain & { name: string; risk: Surface };
-export type Paths = { rp?: Point[]; sem?: Point[] };
+export type Paths = { rp?: Point[]; sem?: Point[]; putn?: Point[] };
 export const methods = ['rp_bit', 'sem_rrtstar'] as const;
 export type Method = typeof methods[number];
 export const methodNames: Record<Method, string> = { rp_bit: 'RP-BIT* A5', sem_rrtstar: 'SEM-RRT*' };

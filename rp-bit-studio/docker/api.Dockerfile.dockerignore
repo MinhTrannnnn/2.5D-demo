@@ -7,6 +7,11 @@
 !benchmark_25d_design/repo_pair_v8/common_oracle.py
 !benchmark_25d_design/repo_pair_v8/reference/include/**
 !benchmark_25d_design/repo_pair_v8/reference/src/**
+!benchmark_25d_design/repo_pair_v8/reference/PUTN_GPL_3.txt
+!benchmark_25d_design/repo_pair_v8/reference/LICENSE
+!benchmark_25d_design/repo_pair_v8/reference/SOURCE.md
 !benchmark_25d_design/repo_pair_v8/reference/tools/native_paper_v3_sem_evaluator.py
+!benchmark_25d_design/repo_pair_v8/reference/tools/rp_bit_a5_field.py
+!benchmark_25d_design/repo_pair_v8/reference/tools/safe_length_field.py
 !benchmark_25d_design/bench25d/**
 **/__pycache__/

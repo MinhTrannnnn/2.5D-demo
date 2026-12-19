@@ -6,6 +6,7 @@ services:
       dockerfile: rp-bit-studio/docker/api.Dockerfile
     volumes:
       - ./data:/app/data:ro
+      - generated-maps:/app/generated
     healthcheck:
       test: ["CMD", "/opt/env/bin/python", "-c", "import json,urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8790/api/health', timeout=2))['ready']"]
       interval: 5s
@@ -20,3 +21,5 @@ services:
     depends_on:
       api:
         condition: service_healthy
+volumes:
+  generated-maps:

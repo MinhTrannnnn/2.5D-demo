@@ -1,12 +1,13 @@
 'use client';
 
+import { MapLibrary, SaveMap, personal } from './MapLibrary';
 import dynamic from 'next/dynamic';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
-import { terrainView } from '../../rp-bit-lab/src/terrain';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type MouseEvent } from 'react';
+import { DEFAULT_MAP_PALETTE, MAP_PALETTES, terrainView, type MapPalette } from '../../rp-bit-lab/src/terrain';
 import { track } from '../../rp-bit-lab/src/rover';
-import type { Paths } from '../../rp-bit-lab/src/model';
+import { difficulties, families, type Difficulty, type Family } from '../../rp-bit-lab/src/model';
 import type { SceneProps } from './Scene';
-import { number, request, seconds, type MapData, type MapInfo, type Plan, type Point, type ReplayData, type Results, type Trace } from './types';
+import { methods, number, request, seconds, turnDensity, type MapData, type MapInfo, type Plan, type Point, type ReplayData, type Results, type Trace } from './types';
 
 const Scene = dynamic(() => import('./Scene'), {
   ssr: false,
@@ -16,7 +17,10 @@ const Scene = dynamic(() => import('./Scene'), {
 type Mode = 'live' | 'replay';
 type Endpoint = 'start' | 'goal';
 type View = SceneProps['view'] | 'flat';
+type Layer = SceneProps['layer'];
 const durationDrive = 8500;
+const paletteStorageKey = 'rpbit-studio-map-palette';
+const groupId = (item: MapInfo) => item.group ?? item.family ?? item.id;
 
 export function Workspace({ mode }: { mode: Mode }) {
   const live = mode === 'live';
@@ -28,53 +32,166 @@ export function Workspace({ mode }: { mode: Mode }) {
   const [retry, setRetry] = useState(0);
   const [data, setData] = useState<MapData | ReplayData | null>(null);
   const [busy, setBusy] = useState(false);
+  const [view, setView] = useState<View>('three');
+  const [layer, setLayer] = useState<Layer>('elevation');
+  const [palette, setPalette] = useState<MapPalette>(DEFAULT_MAP_PALETTE);
+  const generator = useRef<HTMLDialogElement>(null);
+  const [generatorFamily, setGeneratorFamily] = useState<Family>('smooth_obstacles');
+  const [generatorDifficulty, setGeneratorDifficulty] = useState<Difficulty>('medium');
+  const [terrainSeed, setTerrainSeed] = useState('7300');
+  const [generating, setGenerating] = useState(false);
+  const [generatorError, setGeneratorError] = useState('');
+  const locked = busy || generating;
+  const selected = catalog.find(item => item.id === mapId);
+  const presets = catalog.filter(item => !personal(item));
+  const presetGroups = [...new Map(presets.map(item => [groupId(item), item])).values()];
+  const [openCount, setOpenCount] = useState(0);
+  const group = selected && !personal(selected) ? groupId(selected) : '';
+  const variants = presets.filter(item => groupId(item) === group && item.difficulty != null);
 
   useEffect(() => {
-    const controller = new AbortController();
+    try {
+      const saved = localStorage.getItem(paletteStorageKey);
+      if (saved && Object.hasOwn(MAP_PALETTES, saved)) setPalette(saved as MapPalette);
+    } catch {
+      // The default palette is available when browser storage is disabled.
+    }
+  }, []);
+
+  function changePalette(next: MapPalette) {
+    setPalette(next);
+    try {
+      localStorage.setItem(paletteStorageKey, next);
+    } catch {
+      // The selection still applies to the current workspace.
+    }
+  }
+
+  useEffect(() => {
+    let active = true;
     setCatalogError('');
-    Promise.all([
-      request<MapInfo[]>('/api/maps', { signal: controller.signal }),
-      request<{ ready: boolean }>('/api/health', { signal: controller.signal }),
-    ]).then(([items, health]) => {
-      setCatalog(items);
-      setMapId(current => items.some(item => item.id === current) ? current : items[0]?.id ?? '');
-      setReady(health.ready);
-      if (!items.length) setCatalogError('Danh mục bản đồ đang trống.');
-    }).catch(error => { if (!controller.signal.aborted) setCatalogError(error.message); });
-    return () => controller.abort();
-  }, [retry]);
+    // Skip the development-only mount that React immediately cleans up.
+    queueMicrotask(async () => {
+      if (!active) return;
+      try {
+        const [allMaps, health] = await Promise.all([
+          request<MapInfo[]>('/api/maps'),
+          request<{ ready: boolean }>('/api/health'),
+        ]);
+        if (!active) return;
+        const items = live ? allMaps : allMaps.filter(item => !personal(item) && !item.liveOnly);
+        setCatalog(items);
+        const initial = items.find(item => item.difficulty === 'medium') ?? items[0];
+        setMapId(current => items.some(item => item.id === current) ? current : initial?.id ?? '');
+        setReady(health.ready);
+        if (!items.length) setCatalogError('Danh mục bản đồ đang trống.');
+      } catch (error) {
+        if (active) setCatalogError(error instanceof Error ? error.message : 'Không tải được danh mục bản đồ.');
+      }
+    });
+    return () => { active = false; };
+  }, [live, retry]);
 
   useEffect(() => {
     if (!mapId) return;
-    const controller = new AbortController();
+    let active = true;
     setMapError('');
-    request<MapData | ReplayData>(`/api/${live ? 'maps' : 'replays'}/${encodeURIComponent(mapId)}`, { signal: controller.signal })
-      .then(setData)
-      .catch(error => { if (!controller.signal.aborted) setMapError(error.message); });
-    return () => controller.abort();
+    request<MapData | ReplayData>(`/api/${live ? 'maps' : 'replays'}/${encodeURIComponent(mapId)}`)
+      .then(data => { if (active) setData(data); })
+      .catch(error => { if (active) setMapError(error.message); });
+    return () => { active = false; };
   }, [mapId, live, retry]);
 
-  return <>
-    <div className="page-intro">
-      <div>
-        <p className="section-kicker"><i/>{live ? 'LẬP KẾ HOẠCH TRỰC TIẾP' : 'NHẬT KÝ THỰC NGHIỆM'}</p>
-        <h1>{live ? 'Tìm đường trên địa hình 2.5D' : 'Phát lại đường đi của robot'}</h1>
-        <p>{live ? 'Đặt điểm đầu và đích, chạy RP-BIT* rồi xem robot đi theo tuyến vừa tính.'
-          : 'Theo dõi RP-BIT* và SEM-RRT* trên cùng bản đồ, cùng seed bằng các lượt đã lưu.'}</p>
-      </div>
-      <label className="map-select"><span>Bản đồ</span>
-        <select value={mapId} disabled={busy || !catalog.length} onChange={event => setMapId(event.target.value)}>
-          {!catalog.length && <option value="">Đang tải danh mục</option>}
-          {catalog.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-        </select>
-      </label>
+  async function generate(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (locked) return;
+    setGenerating(true);
+    setGeneratorError('');
+    try {
+      const map = await request<MapInfo>('/api/maps/generate', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ family: generatorFamily, difficulty: generatorDifficulty, seed: Number(terrainSeed) }),
+      });
+      setCatalog(items => items.some(item => item.id === map.id) ? items : [...items, map]);
+      setMapId(map.id);
+      generator.current?.close();
+    } catch (failure) {
+      setGeneratorError(failure instanceof TypeError ? 'Mất kết nối với Studio. Hãy thử lại với cùng seed và độ khó.'
+        : failure instanceof Error ? failure.message : 'Không thể sinh bản đồ.');
+    } finally {
+      setGenerating(false);
+    }
+  }
+
+  return <div className="workspace">
+    <div className="workspace-header">
+      <h1 className="workspace-heading">{live ? 'Tìm đường trên địa hình 2.5D' : 'Phát lại đường đi của robot'}</h1>
+      <section className="panel terrain-controls" aria-label="Chọn bản đồ">
+        <div className="map-selectors">
+          <label><span>Địa hình</span>
+            <select value={group} disabled={locked || !presets.length} onChange={event => {
+              const maps = presets.filter(item => groupId(item) === event.target.value);
+              const next = maps.find(item => item.difficulty === selected?.difficulty) ?? maps[0];
+              if (next) setMapId(next.id);
+            }}>
+              <option value="" disabled>{presets.length ? selected && personal(selected) ? selected.name : 'Chọn bản đồ mẫu' : 'Đang tải danh mục'}</option>
+              {presetGroups.map(item => <option key={groupId(item)} value={groupId(item)}>{item.name}</option>)}
+            </select>
+          </label>
+          {variants.length > 0 && <label><span>Độ khó</span>
+            <select value={mapId} disabled={locked} onChange={event => setMapId(event.target.value)}>
+              {variants.map(item => item.difficulty && <option key={item.id} value={item.id}>{difficulties[item.difficulty]}</option>)}
+            </select>
+          </label>}
+        </div>
+        {live && <>
+          <MapLibrary maps={catalog} current={mapId} palette={palette} disabled={locked || !selected}
+            onOpen={id => { setMapId(id); setOpenCount(n => n + 1); }}
+            onDelete={id => {
+              setCatalog(items => items.filter(item => item.id !== id));
+              if (id === mapId) setMapId(presets.find(m => m.family === selected?.family && m.difficulty === selected?.difficulty)?.id ?? presets[0].id);
+            }}/>
+          <button type="button" className="generator-toggle" aria-haspopup="dialog"
+            disabled={locked} onClick={() => generator.current?.showModal()}>Tự sinh bản đồ</button>
+        </>}
+      </section>
     </div>
+    {live && <dialog ref={generator} className="terrain-generator" aria-labelledby="terrain-generator-title"
+      onCancel={event => { if (generating) event.preventDefault(); }}>
+      <h2 id="terrain-generator-title">Tự sinh bản đồ</h2>
+      <form id="terrain-generator-form" onSubmit={generate}>
+        <label>Họ địa hình
+          <select value={generatorFamily} disabled={generating} onChange={event => setGeneratorFamily(event.target.value as Family)}>
+            {Object.entries(families).map(([family, name]) => <option key={family} value={family}>{name}</option>)}
+          </select>
+        </label>
+        <label>Độ khó
+          <select value={generatorDifficulty} disabled={generating} onChange={event => setGeneratorDifficulty(event.target.value as Difficulty)}>
+            {Object.entries(difficulties).map(([difficulty, label]) => <option key={difficulty} value={difficulty}>
+              {difficulty === 'medium' ? 'Trung bình' : label}
+            </option>)}
+          </select>
+        </label>
+        <label>Seed địa hình
+          <input type="number" value={terrainSeed} min={1} max={2147483647} required disabled={generating}
+            onChange={event => setTerrainSeed(event.target.value)}/>
+        </label>
+        {generating && <p className="source" role="status">Đang sinh địa hình và chuẩn bị dữ liệu tìm đường.</p>}
+        {generatorError && <p className="inline-error" role="alert">{generatorError}</p>}
+        <div className="generator-buttons">
+          <button type="button" disabled={generating} onClick={() => generator.current?.close()}>Đóng</button>
+          <button type="submit" className="primary" disabled={locked}>{generating ? 'Đang sinh bản đồ…' : 'Sinh bản đồ'}</button>
+        </div>
+      </form>
+    </dialog>}
     {catalogError || mapError ? <div className="message error" role="alert">
       <span>{catalogError || mapError}</span><button onClick={() => setRetry(value => value + 1)}>Thử lại</button>
     </div> : data?.id === mapId ?
-      <Workbench key={`${mode}:${mapId}`} data={data} live={live} ready={ready} busy={busy} setBusy={setBusy}/>
+      <Workbench key={`${mode}:${mapId}:${openCount}`} onSave={map => setCatalog(items => [map, ...items])} data={data} live={live} ready={ready} busy={busy} setBusy={setBusy}
+        generating={generating} view={view} setView={setView} layer={layer} setLayer={setLayer}
+        palette={palette} setPalette={changePalette}/>
       : <div className="message" role="status">Đang tải bản đồ…</div>}
-  </>;
+  </div>;
 }
 
 function useClock(duration: number) {
@@ -103,36 +220,42 @@ function useClock(duration: number) {
   return { time, seek, playing, toggle: () => setPlaying(on => !on) };
 }
 
-function Workbench({ data, live, ready, busy, setBusy }: {
+function Workbench({ data, onSave, live, ready, busy, setBusy, generating, view, setView, layer, setLayer, palette, setPalette }: {
   data: MapData | ReplayData; live: boolean; ready: boolean; busy: boolean; setBusy: (busy: boolean) => void;
+  generating: boolean; onSave: (map: MapInfo) => void;
+  view: View; setView: (view: View) => void; layer: Layer; setLayer: (layer: Layer) => void;
+  palette: MapPalette; setPalette: (palette: MapPalette) => void;
 }) {
   const region = useRef<HTMLDivElement>(null);
   const controller = useRef<AbortController | null>(null);
   const [start, setStart] = useState(data.terrain.start);
   const [goal, setGoal] = useState(data.terrain.goal);
   const [placing, setPlacing] = useState<Endpoint | null>(null);
-  const [view, setView] = useState<View>('three');
-  const [layer, setLayer] = useState<SceneProps['layer']>('risk');
   const [footprint, setFootprint] = useState(false);
-  const [compare, setCompare] = useState(!live);
+  const [compare, setCompare] = useState(data.compare ?? true);
   const [seed, setSeed] = useState(data.seed);
-  const [budget, setBudget] = useState(3);
+  const [budget, setBudget] = useState(data.budget ?? 3);
   const [result, setResult] = useState<Results>('results' in data ? data.results : {});
   const [error, setError] = useState('');
   const [timeline, setTimeline] = useState<'drive' | 'search'>('drive');
   const [expanded, setExpanded] = useState(false);
   const [immersive, setImmersive] = useState(false);
   const search = timeline === 'search';
-  const duration = search ? Math.max(result.rp_bit?.time_ms ?? 0, result.sem_rrtstar?.time_ms ?? 0, 1) : durationDrive;
+  const comparison = live || ('results' in data && data.results.putn_pf_rrtstar != null);
+  const methodKeys = (Object.keys(methods) as (keyof typeof methods)[])
+    .filter(key => key === 'rp' || (compare && (key !== 'putn' || comparison)));
+  const duration = search ? Math.max(1, ...methodKeys.map(key => result[methods[key].id]?.time_ms ?? 0)) : durationDrive;
   const clock = useClock(duration);
   const terrain = useMemo(() => ({ ...data.terrain, start, goal }), [data.terrain, start, goal]);
   const tracks = useMemo(() => ({
     rp: track(result.rp_bit?.finalPath ?? []),
     sem: track(result.sem_rrtstar?.finalPath ?? []),
+    putn: track(result.putn_pf_rrtstar?.finalPath ?? []),
   }), [result]);
-  const resultAvailable = Boolean(result.rp_bit || result.sem_rrtstar);
-  const playable = tracks.rp.length > 0 || (compare && tracks.sem.length > 0);
-  const distance = Math.max(tracks.rp.length, compare ? tracks.sem.length : 0) * clock.time / durationDrive;
+  const resultAvailable = methodKeys.some(key => result[methods[key].id]);
+  const longest = Math.max(...methodKeys.map(key => tracks[key].length));
+  const playable = longest > 0;
+  const distance = longest * clock.time / durationDrive;
 
   useEffect(() => () => {
     if (controller.current) {
@@ -158,7 +281,7 @@ function Workbench({ data, live, ready, busy, setBusy }: {
 
   useEffect(() => {
     function key(event: KeyboardEvent) {
-      if (event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.defaultPrevented) return;
+      if (document.querySelector('dialog[open]') || event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.defaultPrevented) return;
       if (event.target instanceof Element && event.target.closest('input, select, textarea, [contenteditable]')) return;
       if (event.key.toLowerCase() === 'f') { event.preventDefault(); void toggleFullscreen(); }
       if (event.key === 'Escape') { setImmersive(false); setPlacing(null); }
@@ -172,10 +295,11 @@ function Workbench({ data, live, ready, busy, setBusy }: {
     if (!search || clock.time >= (trace.time_ms ?? duration)) return trace.finalPath;
     return trace.snapshots.findLast(snapshot => snapshot.ms <= clock.time)?.path;
   }
-  const paths = { rp: pathAt(result.rp_bit), sem: compare ? pathAt(result.sem_rrtstar) : undefined };
+  const paths = Object.fromEntries(methodKeys.map(key => [key, pathAt(result[methods[key].id])]));
   const rovers = search ? {} : {
     rp: tracks.rp.at(distance) ?? { point: start, heading: Math.atan2(start[1] - goal[1], goal[0] - start[0]) },
     sem: compare ? tracks.sem.at(distance) : undefined,
+    putn: compare ? tracks.putn.at(distance) : undefined,
   };
 
   function clearResult() {
@@ -198,7 +322,7 @@ function Workbench({ data, live, ready, busy, setBusy }: {
   }
 
   async function run() {
-    if (!ready || busy || controller.current) return;
+    if (!ready || busy || generating || controller.current) return;
     const requestController = new AbortController();
     controller.current = requestController;
     setBusy(true);
@@ -227,7 +351,10 @@ function Workbench({ data, live, ready, busy, setBusy }: {
     : footprint ? 'Vòng kiểm tra được vẽ đúng theo tỉ lệ bản đồ.'
       : 'Robot được phóng lớn để dễ quan sát và di chuyển cùng tốc độ minh họa.';
   const pointHandler = live && placing && !busy ? receivePoint : undefined;
-  const scene = { terrain, layer, paths, rovers, radius: footprint ? data.footprintRadius : undefined, onPoint: pointHandler };
+  const mapLayer = layer === 'risk' && !terrain.overlay ? 'elevation' : layer;
+  const scene = { terrain, layer: mapLayer, palette, paths, rovers, radius: footprint ? data.footprintRadius : undefined, onPoint: pointHandler };
+  const colors = MAP_PALETTES[palette];
+  const paletteGradient = `linear-gradient(90deg, ${colors[mapLayer].join(', ')})`;
   return <div ref={region} className={`studio-region${immersive ? ' studio-immersive' : ''}`}>
     <div className="workbench">
       <section className="panel map-panel" aria-label="Bản đồ tương tác">
@@ -237,29 +364,37 @@ function Workbench({ data, live, ready, busy, setBusy }: {
               <button key={id} aria-pressed={view === id} onClick={() => setView(id)}>{label}</button>)}
           </div>
           <div className="segments" aria-label="Lớp bản đồ">
-            <button aria-pressed={layer === 'risk'} onClick={() => setLayer('risk')}>Rủi ro</button>
-            <button aria-pressed={layer === 'elevation'} onClick={() => setLayer('elevation')}>Cao độ</button>
+            <button aria-pressed={mapLayer === 'risk'} disabled={!terrain.overlay} onClick={() => setLayer('risk')}>Rủi ro</button>
+            <button aria-pressed={mapLayer === 'elevation'} onClick={() => setLayer('elevation')}>Cao độ</button>
           </div>
+          <label className="map-palette">
+            <span>Bảng màu</span>
+            <select value={palette} onChange={event => setPalette(event.target.value as MapPalette)}>
+              {Object.entries(MAP_PALETTES).map(([id, options]) => <option key={id} value={id}>{options.label}</option>)}
+            </select>
+          </label>
           <button className="fullscreen" aria-keyshortcuts="F" aria-pressed={expanded || immersive} onClick={() => void toggleFullscreen()}>
             <span className="full-icon" aria-hidden="true"/>{expanded || immersive ? 'Thoát toàn màn hình' : 'Toàn màn hình'}
           </button>
         </div>
-        <div className={`map-stage${pointHandler ? ' placing' : ''}`}>
+        <div className={`map-stage${pointHandler ? ' placing' : ''}`} style={{ backgroundColor: colors.background }}>
           {view === 'flat' ? <FlatMap {...scene}/> : <Scene {...scene} view={view}/>}
           <div className="map-overlay map-name"><strong>{data.name}</strong>
-            <span>{number((terrain.elevation[0].length - 1) * terrain.cellSize)} × {number((terrain.elevation.length - 1) * terrain.cellSize)} m</span>
+            <span>{data.difficulty && `${difficulties[data.difficulty]} · `}
+              {number((terrain.elevation[0].length - 1) * terrain.cellSize)} × {number((terrain.elevation.length - 1) * terrain.cellSize)} m</span>
+            {data.terrainSeed != null && <span>Seed địa hình {data.terrainSeed}</span>}
           </div>
-          <div className="map-overlay heat-key"><strong>{layer === 'risk' ? 'Rủi ro' : 'Cao độ'}</strong>
-            <i className={layer}/><span>Thấp <b>Cao</b></span>
+          <div className="map-overlay heat-key"><strong>{mapLayer === 'risk' ? 'Rủi ro' : 'Cao độ'}</strong>
+            <i style={{ background: paletteGradient }}/><span>Thấp <b>Cao</b></span>
           </div>
           {pointHandler && <span className="place-hint">Chọn vị trí {placing === 'start' ? 'xuất phát' : 'đích'} trên địa hình</span>}
         </div>
         <div className="map-legends">
-          <span><i className="legend-line rp"/>RP-BIT*</span>
-          {compare && <span><i className="legend-line sem"/>SEM-RRT*</span>}
+          {methodKeys.map(key => <span key={key}><i className={`legend-line ${key}`}/>{methods[key].name}</span>)}
           <span><i className="point-dot start"/>Xuất phát</span>
           <span><i className="point-dot goal"/>Đích</span>
-          <span><i className="point-dot blocked"/>Ô bị chặn</span>
+          <span><i className="point-dot blocked" style={{ backgroundColor: colors.blocked }}/>Ô bị chặn</span>
+          {mapLayer === 'risk' && <span><i className="point-dot no-data"/>Thiếu dữ liệu rủi ro</span>}
           <label className="check footprint"><input type="checkbox" checked={footprint} onChange={event => setFootprint(event.target.checked)}/>
             Vòng kiểm tra {number(data.footprintRadius)} m</label>
         </div>
@@ -282,7 +417,7 @@ function Workbench({ data, live, ready, busy, setBusy }: {
       <div className="side-stack">
         <section className="panel setup">
           <div className="panel-title"><h2>{live ? 'Thiết lập lượt chạy' : 'Ca phát lại'}</h2>
-            <span className={`tag ${live && !ready ? 'tag-muted' : ''}`}>{live ? ready ? 'Worker C++' : 'Worker chưa sẵn sàng' : 'Benchmark v8'}</span>
+            <span className={`tag ${live && !ready ? 'tag-muted' : ''}`}>{live ? ready ? 'Worker C++' : 'Worker chưa sẵn sàng' : data.id.startsWith('demo_') ? 'Demo · 3 giây' : 'Benchmark v8'}</span>
           </div>
           {live ? <>
             <div className="point-list">
@@ -299,16 +434,21 @@ function Workbench({ data, live, ready, busy, setBusy }: {
             </div>
           </> : <p className="source">Seed {data.seed} · {data.id}</p>}
           <label className="check compare"><input type="checkbox" checked={compare} disabled={busy}
-            onChange={event => { setCompare(event.target.checked); if (live) clearResult(); else clock.seek(0); }}/>Đối chiếu SEM-RRT*</label>
-          {live && <button className="primary run" disabled={busy || !ready || seed < 1 || !Number.isInteger(seed)} onClick={() => void run()}>
-            {busy ? 'Đang tính tuyến bằng C++…' : 'Tìm đường'}
-          </button>}
+            onChange={event => { setCompare(event.target.checked); if (live) clearResult(); else clock.seek(0); }}/>
+            {comparison ? 'Đối chiếu SEM-RRT* và PUTN' : 'Đối chiếu SEM-RRT*'}</label>
+          {live && <div className="map-actions">
+            <button className="primary run" disabled={busy || generating || !ready || seed < 1 || !Number.isInteger(seed)} onClick={() => void run()}>
+              {busy ? 'Đang tính…' : 'Tìm đường'}
+            </button>
+            <SaveMap data={data} start={start} goal={goal} seed={seed} budget={budget} compare={compare}
+              disabled={busy || generating || !ready || !Number.isInteger(seed) || seed < 1 || seed > 2147483647} onSave={onSave}/>
+          </div>}
           {error && <p className="inline-error" role="alert">{error}</p>}
         </section>
         <section className="panel metrics-panel" aria-label="Kết quả lượt chạy">
           <div className="panel-title"><h2>Kết quả lượt chạy</h2></div>
           {busy ? <p className="source" role="status">Đang chạy planner và kiểm chứng đường cuối.</p>
-            : resultAvailable ? <Metrics result={result} compare={compare} live={live} time={search ? clock.time : undefined}/>
+            : resultAvailable ? <Metrics result={result} methodKeys={methodKeys} time={search ? clock.time : undefined}/>
               : <p className="source">Kết quả sẽ xuất hiện sau khi chạy thuật toán.</p>}
         </section>
       </div>
@@ -334,41 +474,39 @@ function PointControl({ name, kind, value, selected, onSelect, onChange, disable
   </div>;
 }
 
-function Metrics({ result, compare, live, time }: { result: Results; compare: boolean; live: boolean; time?: number }) {
-  const { rp_bit: rp, sem_rrtstar: sem } = result;
-  const cols = compare ? [rp, sem] : [rp];
+function Metrics({ result, methodKeys, time }: {
+  result: Results; methodKeys: (keyof typeof methods)[]; time?: number;
+}) {
   function status(trace?: Trace) {
     if (!trace) return '—';
     if (time !== undefined && time < (trace.time_ms ?? 0)) {
-      return trace.ttfs_ms != null && time >= trace.ttfs_ms ? 'Đã có đường' : 'Đang tìm';
+      return trace.snapshots.some(snapshot => snapshot.ms <= time) ? 'Đã có đường' : 'Đang tìm';
     }
-    if (trace.finalPath.length) return 'Đã kiểm chứng';
+    if (trace.finalPath.length) return 'Hợp lệ';
     if (trace.status === 'NATIVE_MODEL_REJECTED') return 'Điểm bị từ chối';
     if (trace.status === 'INVALID_PATH') return 'Đường bị loại';
-    return 'Hết giờ, chưa có đường';
+    return 'Chưa có đường';
   }
   const label = (trace?: Trace) => trace?.termination === 'CONVERGED_NO_IMPROVEMENT' ? 'Hội tụ'
-    : trace?.termination === 'TIME_BUDGET' ? 'Trần thời gian' : '—';
+    : trace?.termination === 'TIME_BUDGET' ? 'Hết giờ' : '—';
   const rows: [string, (trace?: Trace) => string][] = [
     ['Trạng thái', status], ['Chiều dài', trace => trace?.apl != null ? number(trace.apl) + ' m' : '—'],
-    ['Rủi ro PRI', trace => number(trace?.pri)], ['Đường đầu tiên', trace => seconds(trace?.ttfs_ms)],
-    ['Dừng tìm kiếm', trace => seconds(trace?.time_ms)], ['Lý do dừng', label],
+    ['Rủi ro PRI', trace => number(trace?.pri)], ['STI', trace => turnDensity(trace?.sti)],
+    ['Dừng sau', trace => seconds(trace?.time_ms)], ['Lý do dừng', label],
   ];
-  return <>
-    <table className="metrics"><thead><tr><th scope="col">Chỉ số</th><th scope="col" className="rp-text">RP-BIT*</th>
-      {compare && <th scope="col" className="sem-text">SEM-RRT*</th>}</tr></thead>
-      <tbody>{rows.map(([name, render]) => <tr key={name}><th scope="row">{name}</th>
-        {cols.map((trace, index) => <td key={index}>{render(trace)}</td>)}</tr>)}</tbody>
-    </table>
-    <p className="source">{live ? 'Tuyến cuối được bộ kiểm chứng hình học độc lập đánh giá. Đồng hồ tìm kiếm tách riêng khâu chuẩn bị.'
-      : 'Dữ liệu phát lại từ benchmark v8. Bảng dùng số liệu cuối của lượt chạy.'}</p>
-  </>;
+  return <table className="metrics"><thead><tr><th scope="col">Chỉ số</th>
+      {methodKeys.map(key => <th key={key} scope="col" className={`${key}-text`}>{methods[key].name}</th>)}</tr></thead>
+      <tbody>{rows.map(([name, render]) => <tr key={name}><th scope="row">
+        {name === 'STI' ? <abbr title="Số lần đổi hướng XY trên 30° trên mỗi mét đường bám địa hình">STI</abbr> : name}
+      </th>
+        {methodKeys.map(key => <td key={key}>{render(result[methods[key].id])}</td>)}</tr>)}</tbody>
+    </table>;
 }
 
-function FlatMap({ terrain, layer, paths, rovers, radius, onPoint }: Omit<SceneProps, 'view'>) {
+function FlatMap({ terrain, layer, palette, paths, rovers, radius, onPoint }: Omit<SceneProps, 'view'>) {
   const ref = useRef<HTMLCanvasElement>(null);
   const draw = useRef<ReturnType<typeof terrainView> | null>(null);
-  const current = useRef<Parameters<ReturnType<typeof terrainView>>>([terrain, layer, paths, rovers, radius ? { radius } : undefined]);
+  const current = useRef<Parameters<ReturnType<typeof terrainView>>>([terrain, layer, paths, rovers, radius ? { radius } : undefined, palette]);
   useLayoutEffect(() => {
     const node = ref.current!;
     const painter = terrainView(node, 'defense');
@@ -378,9 +516,9 @@ function FlatMap({ terrain, layer, paths, rovers, radius, onPoint }: Omit<SceneP
     return () => { draw.current = null; size.disconnect(); };
   }, []);
   useLayoutEffect(() => {
-    current.current = [terrain, layer, paths, rovers, radius ? { radius } : undefined];
+    current.current = [terrain, layer, paths, rovers, radius ? { radius } : undefined, palette];
     draw.current?.(...current.current);
-  }, [terrain, layer, paths, rovers, radius]);
+  }, [terrain, layer, paths, rovers, radius, palette]);
 
   function choose(event: MouseEvent<HTMLCanvasElement>) {
     if (!onPoint) return;

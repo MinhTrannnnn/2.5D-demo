@@ -7,6 +7,7 @@ const config: NextConfig = {
   output: 'standalone',
   outputFileTracingRoot: resolve(__dirname, '..'),
   devIndicators: false,
+  experimental: { proxyTimeout: 50_000 },
   async rewrites() {
     return [{ source: '/api/:path*', destination: `${api}/api/:path*` }];
   },

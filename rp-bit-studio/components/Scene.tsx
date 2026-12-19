@@ -1,19 +1,21 @@
 'use client';
 
 import { Canvas, useFrame, useThree, type ThreeEvent } from '@react-three/fiber';
-import { Component, useEffect, useMemo, useRef, type ReactNode } from 'react';
+import { Component, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react';
 import {
-  BufferGeometry, Color, CurvePath, Float32BufferAttribute, LineCurve3, PerspectiveCamera, TubeGeometry, Vector3,
+  BufferAttribute, BufferGeometry, CanvasTexture, Color, CurvePath, Float32BufferAttribute, LineCurve3,
+  OrthographicCamera, SRGBColorSpace, TubeGeometry, Vector3,
 } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { DEFENSE_COLORS } from '../../rp-bit-lab/src/terrain';
-import type { Paths } from '../../rp-bit-lab/src/model';
+import { DEFENSE_COLORS, MAP_COLORS, MAP_PALETTES, riskIntensity, samplePalette, type MapPalette } from '../../rp-bit-lab/src/terrain';
+import type { Paths, Surface as HeightField } from '../../rp-bit-lab/src/model';
 import type { RoverPose } from '../../rp-bit-lab/src/rover';
 import type { Point, Terrain } from './types';
 
 export type SceneProps = {
   terrain: Terrain;
   layer: 'risk' | 'elevation';
+  palette: MapPalette;
   paths: Paths;
   rovers: Partial<Record<keyof Paths, RoverPose>>;
   radius?: number;
@@ -23,8 +25,32 @@ export type SceneProps = {
 
 type Surface = ReturnType<typeof surfaceLayout>;
 
-function surfaceLayout(terrain: Terrain) {
-  const { elevation, cellSize } = terrain;
+function hillshade(elevation: HeightField) {
+  // Match the 2.5D showcase's northwest light and soft-light blend.
+  const azimuth = (90 - 320) * Math.PI / 180;
+  const altitude = 48 * Math.PI / 180;
+  const east = Math.cos(azimuth) * Math.cos(altitude);
+  const north = Math.sin(azimuth) * Math.cos(altitude);
+  const up = Math.sin(altitude);
+  let minimum = Infinity;
+  let maximum = -Infinity;
+  const shade = elevation.map((row, y) => row.map((_, x) => {
+    const x0 = Math.max(0, x - 1);
+    const x1 = Math.min(row.length - 1, x + 1);
+    const y0 = Math.max(0, y - 1);
+    const y1 = Math.min(elevation.length - 1, y + 1);
+    const dx = 1.25 * (row[x1] - row[x0]) / (x1 - x0);
+    const dy = 1.25 * (elevation[y1][x] - elevation[y0][x]) / (y1 - y0);
+    const light = (up - dx * east + dy * north) / Math.hypot(dx, dy, 1);
+    minimum = Math.min(minimum, light);
+    maximum = Math.max(maximum, light);
+    return light;
+  }));
+  const range = maximum - minimum;
+  return shade.map(row => row.map(light => range > 1e-6 ? (light - minimum) / range : .5));
+}
+
+function surfaceLayout(elevation: HeightField, cellSize: number) {
   const cols = elevation[0].length;
   const rows = elevation.length;
   const width = (cols - 1) * cellSize;
@@ -36,6 +62,7 @@ function surfaceLayout(terrain: Terrain) {
     high = Math.max(high, z);
   }
   const datum = (low + high) / 2;
+  const relief = Math.max(1, Math.min(2.6, .25 * Math.min(width, depth) / (high - low || 1)));
 
   function height([x, y]: Point) {
     const u = Math.max(0, Math.min(cols - 1, x / cellSize));
@@ -46,49 +73,50 @@ function surfaceLayout(terrain: Terrain) {
     const b = v - j;
     const h00 = elevation[j][i];
     const h11 = elevation[j + 1][i + 1];
-    return (a >= b
+    const altitude = a >= b
       ? (1 - a) * h00 + (a - b) * elevation[j][i + 1] + b * h11
-      : (1 - b) * h00 + (b - a) * elevation[j + 1][i] + a * h11) - datum;
+      : (1 - b) * h00 + (b - a) * elevation[j + 1][i] + a * h11;
+    return (altitude - datum) * relief;
   }
 
   return {
-    cols, rows, width, depth, low: low - datum, high: high - datum, height,
+    cols, rows, width, depth, low: (low - datum) * relief, high: (high - datum) * relief,
+    light: hillshade(elevation),
     position: ([x, y]: Point, lift = 0): [number, number, number] =>
       [x - width / 2, height([x, y]) + lift, depth / 2 - y],
   };
 }
 
-const green = new Color('#c8e5d3');
-const deep = new Color('#478979');
-const pale = new Color('#ddeddb');
-const amber = new Color('#f5bf70');
-const clay = new Color('#d87545');
-const obstacle = new Color('#36475c');
-const noData = new Color('#a3b1be');
+const noData = new Color(MAP_COLORS.noData).convertLinearToSRGB();
 
-function terrainMesh(data: Terrain, surface: Surface, layer: SceneProps['layer']) {
+function terrainMesh(data: Terrain, surface: Surface, layer: SceneProps['layer'], palette: MapPalette) {
+  const { elevation, risk, blocked, blockedAlpha } = MAP_PALETTES[palette];
+  const elevationColors = elevation.map(value => new Color(value).convertLinearToSRGB());
+  const riskColors = risk.map(value => new Color(value).convertLinearToSRGB());
+  const obstacle = new Color(blocked).convertLinearToSRGB();
   const positions: number[] = [];
   const colors: number[] = [];
   const indices: number[] = [];
-  const overlay = data.overlay;
+  const overlay = layer === 'risk' ? data.overlay : null;
   const color = new Color();
+  const lerp = (a: Color, b: Color, t: number) => color.copy(a).lerp(b, t);
   for (let j = 0; j < surface.rows; j++) for (let i = 0; i < surface.cols; i++) {
     const x = i * data.cellSize;
     const y = j * data.cellSize;
     const position = surface.position([x, y]);
     positions.push(...position);
-    if (data.blocked[j][i]) color.copy(obstacle);
-    else if (layer === 'risk' && overlay) {
+    if (overlay) {
       const sample = overlay.values[Math.floor((y - overlay.y) / overlay.step)]?.[Math.floor((x - overlay.x) / overlay.step)];
       if (sample == null) color.copy(noData);
-      else {
-        const normalized = Math.sqrt(Math.max(0, Math.min(1, sample / (overlay.rangeMax ?? 40))));
-        if (normalized <= 0.52) color.copy(pale).lerp(amber, normalized / 0.52);
-        else color.copy(amber).lerp(clay, (normalized - 0.52) / 0.48);
-      }
+      else samplePalette(riskColors, riskIntensity(sample, overlay.rangeMax), lerp);
     } else {
-      color.copy(green).lerp(deep, (position[1] - surface.low) / Math.max(0.1, surface.high - surface.low));
+      samplePalette(elevationColors, (position[1] - surface.low) / (surface.high - surface.low || 1), lerp);
+      const light = surface.light[j][i];
+      const softLight = (channel: number) => 2 * light * channel + (1 - 2 * light) * channel ** 2;
+      color.setRGB(softLight(color.r), softLight(color.g), softLight(color.b));
     }
+    if (data.blocked[j][i]) color.lerp(obstacle, overlay ? 1 : blockedAlpha);
+    color.convertSRGBToLinear();
     colors.push(color.r, color.g, color.b);
     if (i < surface.cols - 1 && j < surface.rows - 1) {
       const a = j * surface.cols + i;
@@ -99,8 +127,36 @@ function terrainMesh(data: Terrain, surface: Surface, layer: SceneProps['layer']
   mesh.setIndex(indices);
   mesh.setAttribute('position', new Float32BufferAttribute(positions, 3));
   mesh.setAttribute('color', new Float32BufferAttribute(colors, 3));
-  mesh.computeVertexNormals();
   return mesh;
+}
+
+function TerrainGrid({ surface, step, wire, top }: { surface: Surface; step: number; wire: string; top: boolean }) {
+  const geometry = useMemo(() => {
+    const vertices: number[] = [];
+    for (let y = 0; y < surface.rows; y++) for (let x = 0; x < surface.cols; x++) {
+      const horizontal = x + 1 < surface.cols && (y % 8 === 0 || y === surface.rows - 1);
+      const vertical = y + 1 < surface.rows && (x % 8 === 0 || x === surface.cols - 1);
+      if (horizontal) vertices.push(...surface.position([x * step, y * step], .012), ...surface.position([(x + 1) * step, y * step], .012));
+      if (vertical) vertices.push(...surface.position([x * step, y * step], .012), ...surface.position([x * step, (y + 1) * step], .012));
+    }
+    return new BufferGeometry().setAttribute('position', new Float32BufferAttribute(vertices, 3));
+  }, [surface, step]);
+  const frame = useMemo(() => {
+    const x = surface.width / 2;
+    const z = surface.depth / 2;
+    const low = surface.low - .08;
+    const high = surface.high + 1.4;
+    const vertices: number[] = [];
+    for (let a = -x; a <= x; a += 5) vertices.push(a, low, z, a, low, -z, a, low, -z, a, high, -z);
+    for (let b = -z; b <= z; b += 5) vertices.push(-x, low, b, x, low, b, x, low, b, x, high, b);
+    for (let y = low; y <= high; y += (high - low) / 4) vertices.push(-x, y, -z, x, y, -z, x, y, -z, x, y, z);
+    return new BufferGeometry().setAttribute('position', new Float32BufferAttribute(vertices, 3));
+  }, [surface]);
+  useEffect(() => () => { geometry.dispose(); frame.dispose(); }, [geometry, frame]);
+  return <>
+    <lineSegments geometry={geometry}><lineBasicMaterial color={wire} transparent opacity={.2} depthWrite={false}/></lineSegments>
+    {!top && <lineSegments geometry={frame}><lineBasicMaterial color="#62777d" transparent opacity={.22} depthWrite={false}/></lineSegments>}
+  </>;
 }
 
 function Camera({ surface, top }: { surface: Surface; top: boolean }) {
@@ -108,54 +164,113 @@ function Camera({ surface, top }: { surface: Surface; top: boolean }) {
   const controls = useRef<OrbitControls | null>(null);
   const span = Math.max(surface.width, surface.depth);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (!(camera instanceof OrthographicCamera)) return;
     const orbit = new OrbitControls(camera, gl.domElement);
     orbit.enableDamping = true;
-    orbit.minDistance = span * 0.4;
-    orbit.maxDistance = span * 4;
+    orbit.minZoom = .65;
+    orbit.maxZoom = 6;
     orbit.maxPolarAngle = Math.PI / 2.15;
     orbit.enableRotate = !top;
-    const fit = Math.max(1, 1.2 / (size.width / size.height));
-    if (top) camera.position.set(0, span * 1.68 * fit, 0.001);
-    else camera.position.set(span * 0.80 * fit, span * 0.92 * fit, span * 1.06 * fit);
-    orbit.target.set(0, top ? 0 : -span * 0.085, 0);
-    if (camera instanceof PerspectiveCamera) camera.updateProjectionMatrix();
+    const aspect = size.width / Math.max(1, size.height) || 1;
+    const inclination = 38 * Math.PI / 180;
+    const azimuth = -132 * Math.PI / 180;
+    const horizontal = span * 2 * Math.cos(inclination);
+    const diagonal = Math.hypot(surface.width, surface.depth) / 2;
+    const halfWidth = top ? surface.width / 2 : diagonal;
+    const halfHeight = top ? surface.depth / 2
+      : diagonal * Math.sin(inclination) + (surface.high - surface.low) / 2 * Math.cos(inclination);
+    const fit = Math.max(halfHeight, halfWidth / aspect) * 1.15;
+    camera.left = -fit * aspect;
+    camera.right = fit * aspect;
+    camera.top = fit;
+    camera.bottom = -fit;
+    camera.zoom = 1;
+    if (top) camera.position.set(0, span * 2, .001);
+    else camera.position.set(horizontal * Math.cos(azimuth), span * 2 * Math.sin(inclination), -horizontal * Math.sin(azimuth));
+    orbit.target.set(0, 0, 0);
+    camera.updateProjectionMatrix();
     orbit.update();
+    camera.updateMatrixWorld();
     controls.current = orbit;
     return () => { controls.current = null; orbit.dispose(); };
-  }, [camera, gl, span, top, size.width, size.height]);
+  }, [camera, gl, span, surface, top, size.width, size.height]);
 
   useFrame(() => controls.current?.update());
   return null;
 }
 
-function Route({ points, surface, color }: { points?: Point[]; surface: Surface; color: string }) {
+const routeStyles = {
+  rp: { lift: .17, radius: .14, spacing: 0, mark: 0 },
+  sem: { lift: .24, radius: .14, spacing: 1.5, mark: .78 },
+  putn: { lift: .31, radius: .16, spacing: .92, mark: .23 },
+};
+
+function Route({ points, surface, kind }: { points?: Point[]; surface: Surface; kind: keyof Paths }) {
   const mesh = useMemo(() => {
     if (!points || points.length < 2) return null;
+    const { lift, radius, spacing, mark } = routeStyles[kind];
     const route = new CurvePath<Vector3>();
     for (let i = 1; i < points.length; i++) {
       const a = points[i - 1];
       const b = points[i];
       const count = Math.ceil(Math.hypot(a[0] - b[0], a[1] - b[1]) / 0.3);
-      let cursor = new Vector3(...surface.position(a, 0.14));
+      let cursor = new Vector3(...surface.position(a, lift));
       for (let j = 1; j <= count; j++) {
         const t = j / count;
-        const next = new Vector3(...surface.position([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], 0.14));
+        const next = new Vector3(...surface.position([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], lift));
         route.add(new LineCurve3(cursor, next));
         cursor = next;
       }
     }
-    return route.curves.length ? new TubeGeometry(route, Math.min(520, route.curves.length * 2), 0.10, 6, false) : null;
-  }, [points, surface]);
+    if (!route.curves.length) return null;
+    const length = route.getLength();
+    const segments = Math.max(2, Math.ceil(length / .12));
+    const sides = 6;
+    const geometry = new TubeGeometry(route, segments, radius, sides, false);
+    const index = geometry.getIndex();
+    if (spacing && index) {
+      const indicesPerSegment = 6 * sides;
+      const kept = index.array.filter((_, i) => {
+        const distance = (Math.floor(i / indicesPerSegment) + .5) * length / segments;
+        return distance % spacing < mark;
+      });
+      geometry.setIndex(new BufferAttribute(kept, 1));
+    }
+    return geometry;
+  }, [points, surface, kind]);
   useEffect(() => () => mesh?.dispose(), [mesh]);
-  return mesh && <mesh geometry={mesh}><meshBasicMaterial color={color}/></mesh>;
+  return mesh && <mesh geometry={mesh}><meshBasicMaterial color={DEFENSE_COLORS[kind]} toneMapped={false}/></mesh>;
 }
 
-function Endpoint({ point, surface, color }: { point: Point; surface: Surface; color: string }) {
-  return <group position={surface.position(point, 0.16)}>
-    <mesh rotation-x={-Math.PI / 2}><ringGeometry args={[0.42, 0.63, 32]}/><meshBasicMaterial color={color} side={2}/></mesh>
-    <mesh position-y={0.3}><cylinderGeometry args={[0.13, 0.13, 0.57, 14]}/><meshStandardMaterial color={color}/></mesh>
-    <mesh position-y={0.66}><sphereGeometry args={[0.23, 18, 12]}/><meshStandardMaterial color={color}/></mesh>
+function Endpoint({ point, surface, color, label }: { point: Point; surface: Surface; color: string; label: string }) {
+  const marker = useMemo(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 64;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.beginPath();
+    ctx.arc(32, 32, 26, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = '#fff';
+    ctx.stroke();
+    ctx.fillStyle = '#fff';
+    ctx.font = 'bold 31px system-ui';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label, 32, 33);
+    const texture = new CanvasTexture(canvas);
+    texture.colorSpace = SRGBColorSpace;
+    return texture;
+  }, [color, label]);
+  useEffect(() => () => marker?.dispose(), [marker]);
+  return <group position={surface.position(point, .13)}>
+    <mesh position-y={.4}><cylinderGeometry args={[.032, .032, .8, 8]}/><meshBasicMaterial color="#263746"/></mesh>
+    {marker && <sprite position-y={.92} scale={[1.55, 1.55, 1]} renderOrder={2}>
+      <spriteMaterial map={marker} transparent depthTest={false} depthWrite={false} toneMapped={false}/>
+    </sprite>}
   </group>;
 }
 
@@ -178,9 +293,11 @@ function Robot({ pose, surface, color, radius }: { pose: RoverPose; surface: Sur
   </group>;
 }
 
-function World({ terrain, layer, paths, rovers, radius, view, onPoint }: SceneProps) {
-  const surface = useMemo(() => surfaceLayout(terrain), [terrain.elevation, terrain.cellSize]);
-  const mesh = useMemo(() => terrainMesh(terrain, surface, layer), [terrain.elevation, terrain.overlay, terrain.blocked, terrain.cellSize, surface, layer]);
+function World({ terrain, layer, palette, paths, rovers, radius, view, onPoint }: SceneProps) {
+  const visualElevation = terrain.surfaceElevation ?? terrain.elevation;
+  const surface = useMemo(() => surfaceLayout(visualElevation, terrain.cellSize), [visualElevation, terrain.cellSize]);
+  const mesh = useMemo(() => terrainMesh(terrain, surface, layer, palette),
+    [terrain.elevation, terrain.overlay, terrain.blocked, terrain.cellSize, surface, layer, palette]);
   useEffect(() => () => mesh.dispose(), [mesh]);
 
   function choose(event: ThreeEvent<MouseEvent>) {
@@ -191,22 +308,19 @@ function World({ terrain, layer, paths, rovers, radius, view, onPoint }: ScenePr
   }
 
   return <>
-    <color attach="background" args={['#f0f2e9']}/>
-    <ambientLight intensity={1.65}/>
-    <directionalLight position={[-12, 21, 11]} intensity={2.1} color="#ffffff"/>
+    <color attach="background" args={[MAP_PALETTES[palette].background]}/>
+    <ambientLight intensity={1.6}/>
+    <directionalLight position={[-12, 21, 11]} intensity={1.4} color="#ffffff"/>
     <Camera surface={surface} top={view === 'top'}/>
-    <mesh position-y={surface.low - 0.56}>
-      <boxGeometry args={[surface.width + 0.14, 0.95, surface.depth + 0.14]}/>
-      <meshStandardMaterial color="#bac5b2" roughness={1}/>
-    </mesh>
-    <mesh geometry={mesh} onClick={choose}><meshStandardMaterial vertexColors roughness={0.93}/></mesh>
-    <gridHelper args={[Math.max(surface.width, surface.depth) * 1.65, 20, '#bbc7b4', '#dce3d5']} position-y={surface.low - 1.1}/>
-    <Route points={paths.sem} color={DEFENSE_COLORS.sem} surface={surface}/>
-    <Route points={paths.rp} color={DEFENSE_COLORS.rp} surface={surface}/>
-    <Endpoint point={terrain.start} color="#234fd2" surface={surface}/>
-    <Endpoint point={terrain.goal} color="#b4511b" surface={surface}/>
-    {rovers.sem && <Robot pose={rovers.sem} color={DEFENSE_COLORS.sem} surface={surface} radius={radius}/>}
-    {rovers.rp && <Robot pose={rovers.rp} color={DEFENSE_COLORS.rp} surface={surface} radius={radius}/>}
+    <mesh geometry={mesh} onClick={choose}><meshBasicMaterial vertexColors toneMapped={false}/></mesh>
+    <TerrainGrid surface={surface} step={terrain.cellSize} wire={MAP_PALETTES[palette].wire} top={view === 'top'}/>
+    {(['rp', 'sem', 'putn'] as const).map(key => <Route key={key} points={paths[key]} kind={key} surface={surface}/>)}
+    <Endpoint point={terrain.start} color={MAP_COLORS.start} label="S" surface={surface}/>
+    <Endpoint point={terrain.goal} color={MAP_COLORS.goal} label="G" surface={surface}/>
+    {(['rp', 'sem', 'putn'] as const).map(key => {
+      const pose = rovers[key];
+      return pose && <Robot key={key} pose={pose} color={DEFENSE_COLORS[key]} surface={surface} radius={radius}/>;
+    })}
   </>;
 }
 
@@ -219,7 +333,7 @@ class SceneBoundary extends Component<{ children: ReactNode }, { failed: boolean
 }
 
 export default function Scene(props: SceneProps) {
-  return <SceneBoundary><Canvas camera={{ fov: 39, near: 0.1, far: 230 }} dpr={[1, 1.65]}
+  return <SceneBoundary><Canvas flat orthographic camera={{ manual: true, near: .1, far: 230 }} dpr={[1, 1.65]}
     fallback={<p className="scene-error">WebGL không sẵn sàng. Chọn 2D để tiếp tục.</p>}>
     <World {...props}/>
   </Canvas></SceneBoundary>;
